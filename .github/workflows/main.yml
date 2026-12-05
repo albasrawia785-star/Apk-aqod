@@ -1,0 +1,101 @@
+name: Build Aqood Pro Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-android-apk:
+    name: Build Aqood Pro Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP archive (if present) & locate project directory
+        run: |
+          if [ ! -f package.json ]; then
+            while IFS= read -r -d '' zfile; do
+              echo "Extracting ZIP: $zfile"
+              unzip -o "$zfile" -d .
+            done < <(find . -maxdepth 3 -type f -name "*.zip" -not -path "./.git/*" -not -path "./node_modules/*" -print0)
+          fi
+
+          PKG_FILE=$(find . -maxdepth 4 -type f -name "package.json" -not -path "*/node_modules/*" -not -path "*/.git/*" | head -n 1)
+          if [ -z "$PKG_FILE" ]; then
+            echo "ERROR: Could not find package.json even after extracting ZIP files."
+            ls -la
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PKG_FILE")
+          echo "Found project at: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies & Capacitor 6
+        run: |
+          cd "$PROJECT_DIR"
+          npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+      - name: Build production web bundle
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
+        run: |
+          cd "$PROJECT_DIR"
+          npm run build
+          if [ ! -f dist/index.html ]; then
+            echo "ERROR: dist/index.html was not generated."
+            exit 1
+          fi
+
+      - name: Prepare Capacitor Android project
+        run: |
+          cd "$PROJECT_DIR"
+          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ]; then
+            cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "com.aqoodpro.app",
+            "appName": "عقود برو",
+            "webDir": "dist",
+            "server": {
+              "androidScheme": "https"
+            }
+          }
+          EOF
+          fi
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Build Android APK
+        run: |
+          cd "$PROJECT_DIR/android"
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aqood-Pro-Android-APK
+          path: "**/android/app/build/outputs/apk/debug/*.apk"
+          if-no-files-found: error
