@@ -21,23 +21,30 @@ jobs:
 
       - name: Extract ZIP archive (if present) & locate project directory
         run: |
-          if [ ! -f package.json ]; then
+          SEARCH_ROOT="."
+          ZIPS=$(find . -maxdepth 3 -type f -name "*.zip" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./_zip_src/*")
+          if [ -n "$ZIPS" ]; then
+            rm -rf _zip_src
+            mkdir -p _zip_src
             while IFS= read -r -d '' zfile; do
               echo "Extracting ZIP: $zfile"
-              unzip -o "$zfile" -d .
-            done < <(find . -maxdepth 3 -type f -name "*.zip" -not -path "./.git/*" -not -path "./node_modules/*" -print0)
+              unzip -o "$zfile" -d _zip_src
+            done < <(find . -maxdepth 3 -type f -name "*.zip" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./_zip_src/*" -print0)
+            SEARCH_ROOT="_zip_src"
           fi
 
-          PKG_FILE=$(find . -maxdepth 4 -type f -name "package.json" -not -path "*/node_modules/*" -not -path "*/.git/*" | head -n 1)
+          PKG_FILE=$(find "$SEARCH_ROOT" -maxdepth 4 -type f -name "package.json" -not -path "*/node_modules/*" -not -path "*/.git/*" | head -n 1)
           if [ -z "$PKG_FILE" ]; then
-            echo "ERROR: Could not find package.json even after extracting ZIP files."
+            echo "ERROR: Could not find package.json."
             ls -la
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$PKG_FILE")
+          PROJECT_DIR=$(cd "$(dirname "$PKG_FILE")" && pwd)
+          REPO_ROOT=$(pwd)
           echo "Found project at: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "REPO_ROOT=$REPO_ROOT" >> "$GITHUB_ENV"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -56,11 +63,56 @@ jobs:
           npm install --legacy-peer-deps
           npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
 
-      - name: Build production web bundle
+      - name: Build production web bundle (with .env Turso config)
         env:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
+          SECRET_TURSO_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          SECRET_TURSO_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          SECRET_ADMIN_PASS: ${{ secrets.ADMIN_PASSWORD }}
         run: |
           cd "$PROJECT_DIR"
+          eval "$(node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const candidates = [
+              "aqod", "aqod.txt", ".env", "evn", ".env.txt", "evn.txt",
+              path.join(process.env.REPO_ROOT || ".", "aqod"),
+              path.join(process.env.REPO_ROOT || ".", "aqod.txt"),
+              path.join(process.env.REPO_ROOT || ".", ".env"),
+              path.join(process.env.REPO_ROOT || ".", "evn"),
+              path.join(process.env.REPO_ROOT || ".", ".env.txt"),
+              path.join(process.env.REPO_ROOT || ".", "evn.txt"),
+            ];
+            const map = {};
+            let usedFile = "";
+            for (const c of candidates) {
+              if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+                usedFile = c;
+                const raw = fs.readFileSync(c, "utf8").replace(/^\uFEFF/, "");
+                for (const r of raw.split(/\r?\n/)) {
+                  const line = r.trim().replace(/^export\s+/, "");
+                  if (!line || line.startsWith("#")) continue;
+                  const idx = line.indexOf("=");
+                  if (idx <= 0) continue;
+                  const k = line.slice(0, idx).trim();
+                  let v = line.slice(idx + 1).trim();
+                  if ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("\x27") && v.endsWith("\x27"))) v = v.slice(1, -1);
+                  if (v) map[k] = v;
+                }
+                if (map.TURSO_DATABASE_URL || map.VITE_TURSO_DATABASE_URL) break;
+              }
+            }
+            const url = process.env.SECRET_TURSO_URL || map.TURSO_DATABASE_URL || map.VITE_TURSO_DATABASE_URL || "";
+            const token = process.env.SECRET_TURSO_TOKEN || map.TURSO_AUTH_TOKEN || map.VITE_TURSO_AUTH_TOKEN || "";
+            const admin = process.env.SECRET_ADMIN_PASS || map.ADMIN_PASSWORD || map.VITE_ADMIN_PASSWORD || "";
+            console.log("export FOUND_ENV_FILE=" + JSON.stringify(usedFile));
+            console.log("export VITE_TURSO_DATABASE_URL=" + JSON.stringify(url));
+            console.log("export VITE_TURSO_AUTH_TOKEN=" + JSON.stringify(token));
+            console.log("export VITE_ADMIN_PASSWORD=" + JSON.stringify(admin));
+          ')"
+          echo "Env file detected: ${FOUND_ENV_FILE:-NONE}"
+          echo "Turso URL present: $([ -n "$VITE_TURSO_DATABASE_URL" ] && echo YES || echo NO)"
+          echo "Turso Token present: $([ -n "$VITE_TURSO_AUTH_TOKEN" ] && echo YES || echo NO)"
           npm run build
           if [ ! -f dist/index.html ]; then
             echo "ERROR: dist/index.html was not generated."
